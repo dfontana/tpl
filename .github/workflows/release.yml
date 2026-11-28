@@ -1,12 +1,13 @@
 name: release
 
 on:
+  pull_request:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -16,57 +17,128 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      - name: Check release version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "tpl") | .version')
+          if [[ ! "$TAG" =~ $stable || "$TAG" != "v$version" ]]; then
+            echo "Expected the stable tag v$version to match Cargo.toml" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked --all-targets --target ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
-        run: |
-          bin="target/${{ matrix.target }}/release/tpl"
-          out="tpl-${{ matrix.target }}"
-          tar -czf "${out}.tar.gz" -C "$(dirname "$bin")" tpl
-          echo "asset=${out}.tar.gz" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -czf "tpl-$TARGET.tar.gz" -C "${CARGO_TARGET_DIR:-target}/$TARGET/release" tpl
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
           name: tpl-${{ matrix.target }}
-          path: ${{ env.asset }}
+          path: tpl-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
-        with:
-          files: ${{ env.asset }}
-
-  notify-tap:
-    name: bump homebrew tap
+  publish:
+    # Non-stable or mismatched versions are rejected by the read-only matrix.
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      startsWith(github.ref, 'refs/tags/v') && github.repository == 'dfontana/tpl' &&
+      !github.event.deleted
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     steps:
-      - name: Trigger formula update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: ${{ runner.temp }}/tpl-dist
+
+      - name: Publish complete release
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.TAP_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: dfontana/tpl
+          TAG: ${{ github.ref_name }}
+          DIST: ${{ runner.temp }}/tpl-dist
         run: |
-          gh api repos/dfontana/homebrew-tap/dispatches \
-            -f event_type=tpl-release \
-            -F client_payload[tag]="${{ github.ref_name }}"
+          set -euo pipefail
+          archives=(
+            tpl-aarch64-apple-darwin.tar.gz
+            tpl-aarch64-unknown-linux-gnu.tar.gz
+            tpl-x86_64-unknown-linux-gnu.tar.gz
+          )
+          shopt -s nullglob dotglob
+          downloaded=("$DIST"/*)
+          if ((${#downloaded[@]} != ${#archives[@]})); then
+            echo "Unexpected number of downloaded artifacts" >&2
+            exit 1
+          fi
+          assets=()
+          for archive in "${archives[@]}"; do
+            dir="$DIST/${archive%.tar.gz}"
+            entries=("$dir"/*)
+            file="$dir/$archive"
+            if ((${#entries[@]} != 1)) || [[ ! -f "$file" || -L "$file" || ! -s "$file" ]]; then
+              echo "Expected only a non-empty archive at $file" >&2
+              exit 1
+            fi
+            members=$(tar -tzf "$file")
+            if [[ "$members" != tpl ]]; then
+              echo "Expected only the tpl binary in $file" >&2
+              exit 1
+            fi
+            assets+=("$file")
+          done
+
+          check_tag() {
+            gh api "repos/$GH_REPO/git/ref/tags/$TAG" \
+              | jq -e --arg sha "$GITHUB_SHA" '.object | .type == "commit" and .sha == $sha' >/dev/null
+          }
+          if ! gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+            | jq -e --arg tag "$TAG" 'length > 0 and all(.[][]; .tag_name != $tag)' >/dev/null; then
+            echo "Could not confirm that $TAG has no existing release or draft" >&2
+            exit 1
+          fi
+          check_tag
+          url=$(gh release create "$TAG" --draft --verify-tag --generate-notes)
+          gh release upload "$TAG" "${assets[@]}"
+          gh release view "$TAG" --json url,tagName,isDraft,isPrerelease,assets \
+            | jq -e --arg tag "$TAG" --arg url "$url" --args '
+                .url == $url and .tagName == $tag and .isDraft and (.isPrerelease == false) and
+                all(.assets[]; .state == "uploaded" and .size > 0) and
+                ([.assets[].name] | sort) == ($ARGS.positional | sort)
+              ' "${archives[@]}"
+          check_tag
+          gh release edit "$TAG" --draft=false

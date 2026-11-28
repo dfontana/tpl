@@ -2,11 +2,19 @@
 
 Render templated dotfiles using data sourced from the environment, a config file, or CLI arguments. Supports one-shot rendering and live file watching.
 
-## Install
+## Install with mise
+
+With [mise](https://mise.jdx.dev/) installed, use the public GitHub release directly:
 
 ```sh
-cargo install --path .
+mise use --global github:dfontana/tpl@latest
+mise exec -- tpl --version
 ```
+
+Omit `--global` to install for one project. For a reproducible install, use an
+exact version such as `github:dfontana/tpl@0.1.1` instead of `@latest`. Release
+binaries are available for Linux x86-64 and ARM64 (glibc) and Apple Silicon macOS.
+From a source checkout, you can also run `cargo install --locked --path .`.
 
 ## Config file
 
@@ -142,3 +150,34 @@ tpl watch --debounce 1s    # default: 500ms
 tpl -v     # info
 tpl -vv    # debug (also enables deadlock detection)
 ```
+
+## Releasing
+
+Pull requests and manual runs test, build, and package all three targets without
+publishing. Only a tag push to `dfontana/tpl` can publish, and only for a stable
+`vMAJOR.MINOR.PATCH` matching `Cargo.toml` after all three builds pass.
+
+1. Bump the package version in `Cargo.toml` and refresh `Cargo.lock` (for
+   example, with `cargo test --all-targets`). Verify with
+   `cargo test --locked --all-targets`, then land both files on `master`.
+2. Push a **new lightweight tag** for the version at the exact reviewed commit on
+   canonical `master`. Do not pre-create a release or move a tag. Use GitHub tag
+   rulesets to restrict who can create `v*` tags and to prevent their updates or
+   deletion while a release is publishing.
+3. In the GitHub Actions run for that tag push, confirm all builds and the
+   publisher succeeded. Check that the tag points to the reviewed commit and
+   that the release is public, is not a prerelease, and has exactly these three
+   uploaded assets:
+
+   - `tpl-x86_64-unknown-linux-gnu.tar.gz`
+   - `tpl-aarch64-unknown-linux-gnu.tar.gz`
+   - `tpl-aarch64-apple-darwin.tar.gz`
+
+The publisher creates a draft, uploads and verifies all three assets, then
+publishes it. These are separate GitHub API calls, so a failed run can leave a
+draft. Confirm the draft belongs to the failed run and that the tag still
+points to the same reviewed commit.
+Delete **only that draft**, leaving the tag in place, then rerun the original
+tag-push workflow (not a manual dispatch). The publisher will not resume or
+replace an existing draft or release. If an incorrect release is already
+public, fix it with a new version and tag.
