@@ -1,11 +1,13 @@
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use clap_verbosity_flag::{ErrorLevel, Level, Verbosity};
+use clap_verbosity_flag::{ErrorLevel, Verbosity};
 use directories::{ProjectDirs, UserDirs};
-use minijinja::value::Object;
+use minijinja::value::{Object, Serde};
 use minijinja::{Environment, Value};
-use notify_debouncer_full::notify::{Error, RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, FileIdMap};
+use notify_debouncer_full::notify::{Error, RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{
+    new_debouncer_opt, Config as DebouncerConfig, DebouncedEvent, Debouncer, FileIdMap,
+};
 use parking_lot::{deadlock, Mutex, RwLock};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -91,7 +93,7 @@ fn main() -> Result<(), anyhow::Error> {
     if cli
         .verbose
         .log_level()
-        .filter(|l| *l >= Level::Debug)
+        .filter(|l| *l >= log::Level::Debug)
         .is_some()
     {
         spawn_deadlock_debug();
@@ -164,7 +166,7 @@ impl Object for ConfigResolver {
             .unwrap()
             .extra
             .get(key.as_str()?)
-            .map(Value::from_serialize)
+            .map(|value| Value::from(Serde(value)))
             .inspect(|_| log::debug!("Resolved key from Config: {}", key))
     }
 }
@@ -235,7 +237,7 @@ impl Tpl {
     /// Subscribe this template's src for updates. The parent is subscribed and later
     /// child events filtered to this template specifically, to cover a shortcoming of
     /// inotify where file deletes->creations cause subscriptions to be lost
-    fn try_subscribe(&self, w: &mut RecommendedWatcher) {
+    fn try_subscribe(&self, w: &mut Debouncer<RecommendedWatcher, FileIdMap>) {
         println!("Subscribing to: {:?}", self.src());
         if let Err(err) = w
             .watch(self.src().parent().unwrap(), RecursiveMode::Recursive)
@@ -350,9 +352,8 @@ fn init_watcher(
 
     let env1 = env.clone();
     let ctx1 = ctx.clone();
-    let watcher = Arc::new(Mutex::new(new_debouncer(
-        debounce,
-        None,
+    let watcher = Arc::new(Mutex::new(new_debouncer_opt(
+        DebouncerConfig::default().with_timeout(debounce),
         move |res: Result<Vec<DebouncedEvent>, Vec<Error>>| match res {
             // TODO: Nice to have: re-render the precise files that changed only
             Ok(e) => {
@@ -375,6 +376,7 @@ fn init_watcher(
             }
             Err(e) => log::error!("Watcher failed {:?}", e),
         },
+        FileIdMap::new(),
     )?));
 
     {
@@ -382,7 +384,7 @@ fn init_watcher(
         let binding = CONFIG.read();
         let cfg = binding.as_ref().unwrap();
         for t in cfg.tpls.iter() {
-            t.try_subscribe(w.watcher());
+            t.try_subscribe(&mut w);
             if let Err(e) = t.render(&env, &ctx) {
                 log::error!("Failed to render template: {:#}", e);
             }
@@ -395,9 +397,8 @@ fn init_watcher(
     let cfg_locs_2: Vec<PathBuf> = cfg_locs.to_vec();
     let env2 = env.clone();
     let ctx2 = ctx.clone();
-    let mut config_watcher = new_debouncer(
-        debounce,
-        None,
+    let mut config_watcher = new_debouncer_opt(
+        DebouncerConfig::default().with_timeout(debounce),
         move |res: Result<Vec<DebouncedEvent>, Vec<Error>>| match res {
             Ok(events) => {
                 let changed = events
@@ -412,7 +413,7 @@ fn init_watcher(
                     let binding = CONFIG.read();
                     let cfg = binding.as_ref().unwrap();
                     for t in cfg.tpls.iter() {
-                        t.try_subscribe(w2.lock().watcher());
+                        t.try_subscribe(&mut w2.lock());
                         if let Err(e) = t.render(&env2, &ctx2) {
                             log::error!("Failed to render template: {:#}", e);
                         }
@@ -421,11 +422,10 @@ fn init_watcher(
             }
             Err(e) => log::error!("Watcher failed {:?}", e),
         },
+        FileIdMap::new(),
     )?;
     for loc in cfg_locs {
-        config_watcher
-            .watcher()
-            .watch(loc.parent().unwrap(), RecursiveMode::Recursive)?;
+        config_watcher.watch(loc.parent().unwrap(), RecursiveMode::Recursive)?;
     }
 
     Ok((config_watcher, watcher))
